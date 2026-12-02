@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { FormEvent, KeyboardEvent } from 'react';
+import type { FormEvent, KeyboardEvent, Ref } from 'react';
 import { EditorContent, useEditor, useEditorState } from '@tiptap/react';
 import type { Editor } from '@tiptap/react';
 import { documentExtensions } from '../editor.js';
@@ -8,20 +8,21 @@ import type { Account, DocumentDetail, DocumentList, DocumentSummary, SaveOutcom
 import { checkpoint, discardDraft, loadDraft, markDraftPending } from './recovery.js';
 import type { Draft, SaveAttempt } from './recovery.js';
 import { createWorkspaceSessionLoader, rememberSharedDocument, request, RequestError } from './workspace-api.js';
-import { Icon, WelcomeArt, WorkspaceSymbols } from './workspace-art.js';
+import { Icon, WorkspaceSymbols } from './workspace-art.js';
 import type { IconName } from './workspace-art.js';
+import stationery from './assets/folio-stationery.webp';
 
 const json = (value: unknown): RequestInit => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
 const message = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong. Please try again.';
 
 function DocumentGroup({ title, documents, selected, disabled, onOpen }: { title: string; documents: DocumentSummary[]; selected?: string; disabled: boolean; onOpen: (id: string) => void }) {
   return <section className="document-group">
-    <div className="group-heading"><h3>{title}</h3><span>{documents.length}</span></div>
+    <div className="group-heading"><h3><Icon name={title === 'Owned' ? 'file' : 'share'} />{title}</h3><span>{documents.length}</span></div>
     {documents.length ? <ul className="document-list" role="list">{documents.map(doc => {
       const current = selected === doc.id;
       return <li key={doc.id}><button type="button" className="document-link" aria-current={current ? 'true' : undefined} disabled={disabled} onClick={() => onOpen(doc.id)}>
         <Icon name="file" />
-        <span><strong>{doc.title}</strong>{title === 'Shared with me' && <small>From {doc.owner.name}</small>}</span>
+        <span><strong title={doc.title}>{doc.title}</strong>{title === 'Shared with me' && <small>From {doc.owner.name}</small>}</span>
         {current && <Icon name="check" />}
       </button></li>;
     })}</ul> : <p className="empty-list">{title === 'Owned' ? 'Your documents will appear here.' : 'Nothing shared with you yet.'}</p>}
@@ -71,10 +72,12 @@ type WorkspaceApi = { request: <T>(url: string, options?: RequestInit) => Promis
 function DocumentHeader({ document }: { document: DocumentDetail }) {
   const owner = document.access === 'owner';
   return <header className="editor-top">
-    <div>
-      <p className="eyebrow">{owner ? 'Your document' : 'Shared document'}</p>
-      <h3>{owner ? 'Editor' : document.title}</h3>
-      {!owner && <p className="subtle document-byline"><Icon name="lock" /><span>Read-only · Shared by {document.owner.name}</span></p>}
+    <div className="editor-identity">
+      <span className="icon-tile"><Icon name={owner ? 'file' : 'lock'} /></span>
+      <div>
+        <h3>{owner ? 'Document editor' : document.title}</h3>
+        {!owner && <p className="subtle">Read-only · Shared by {document.owner.name}</p>}
+      </div>
     </div>
     {owner && <span className="access-pill">Owner</span>}
   </header>;
@@ -147,8 +150,10 @@ function DocumentSharing({
   onShare: (event: FormEvent) => void;
 }) {
   return <section className="sharing">
-    <h4>Share this document</h4>
-    <p className="subtle">People you share with can read the saved version.</p>
+    <header className="sharing-heading">
+      <span className="icon-tile"><Icon name="share" /></span>
+      <div><h4>Share this document</h4><p className="subtle">People you share with can read the saved version.</p></div>
+    </header>
     <form onSubmit={onShare} aria-label="Share document">
       <label htmlFor="recipient">Recipient</label>
       <div className="share-row">
@@ -332,7 +337,9 @@ function DocumentView({ document: initial, accounts, api, snapshot, navigating, 
         <EditorContent editor={editor} className="editor-content" />
         <div className="save-row">
           <button className="primary" type="submit" disabled={!canEdit || saving || conflict || !!attempt}><Icon name="save" />{saving ? 'Saving…' : 'Save'}</button>
-          <span role="status" className="save-status">{status}</span>
+          <span role="status" className="save-status" data-saved={status === 'Saved'}>
+            {status === 'Saved' && <Icon name="check" />}{status}
+          </span>
         </div>
       </form>
       <DocumentSaveNotices receipt={receipt} recovery={recovery} limited={limited} attempt={attempt} conflict={conflict}
@@ -365,23 +372,29 @@ const writeAttempt = (key: string, value: string | null) => {
   try { if (value) sessionStorage.setItem(key, value); else sessionStorage.removeItem(key); } catch { /* Keep the attempt while this page lives. */ }
 };
 
-function AccountSwitcher({ session, choice, busy, onChoiceChange, onSwitch }: {
+function AccountSwitcher({ session, choice, busy, selectRef, onChoiceChange, onSwitch }: {
   session: Session | null;
   choice: string;
   busy: boolean;
+  selectRef: Ref<HTMLSelectElement>;
   onChoiceChange: (choice: string) => void;
   onSwitch: (accountId: string) => Promise<void>;
 }) {
   const account = session?.account;
   const disabled = !session || busy;
   return <form className="account" aria-label="Choose demo account" onSubmit={event => { event.preventDefault(); void onSwitch(choice); }}>
-    <label htmlFor="account">Demo account</label>
-    <select id="account" name="accountId" value={choice} disabled={disabled} onChange={event => onChoiceChange(event.target.value)}>
+    <div className="account-identity">
+      <span className="icon-tile"><Icon name="user" /></span>
+      <div>
+        <label htmlFor="account">Demo account</label>
+        <p id="account-status">{account ? <>Active: <strong>{account.name}</strong></> : 'For demonstration only'}</p>
+      </div>
+    </div>
+    <select ref={selectRef} id="account" name="accountId" value={choice} disabled={disabled} aria-describedby="account-status" onChange={event => onChoiceChange(event.target.value)}>
       <option value="">Choose an account</option>
       {session?.demoAccounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}
     </select>
     <button type="submit" disabled={disabled || !choice || choice === account?.id}>Switch account</button>
-    <p>{account ? <>Active: <strong>{account.name}</strong></> : 'Demo only · not a secure sign-in'}</p>
   </form>;
 }
 
@@ -404,13 +417,42 @@ function WorkspaceVerificationError({ verified, message, reloadRequired, onRetry
   </div>;
 }
 
-function WorkspaceWelcome({ signedIn }: { signedIn: boolean }) {
-  return <section className="welcome">
-    <WelcomeArt />
-    <p className="eyebrow">{signedIn ? 'Ready to write' : 'Get started'}</p>
-    <h3>{signedIn ? 'Every idea starts somewhere.' : 'A place for your ideas.'}</h3>
-    <p>{signedIn ? 'Open a document from your library, start a blank one, or import a text file.' : 'Choose a demo account to create, import, and share documents.'}</p>
-  </section>;
+function WorkspaceWelcome({ signedIn, busy, retryCreate, onCreate, onChooseAccount, onBrowse, onImport }: {
+  signedIn: boolean;
+  busy: boolean;
+  retryCreate: boolean;
+  onCreate: () => void;
+  onChooseAccount: () => void;
+  onBrowse: () => void;
+  onImport: () => void;
+}) {
+  return <>
+    <section className="welcome">
+      <img className="welcome-art" src={stationery} alt="" width={1260} height={840} fetchPriority="high" />
+      <div className="welcome-copy">
+        <h3>A place for <em>your ideas.</em></h3>
+        <p>{signedIn ? 'Start with a blank page, pick up a draft, or open a document from your library.' : 'Choose a demo account to create, import, and share documents.'}</p>
+        <button className="primary" type="button" disabled={busy} onClick={signedIn ? onCreate : onChooseAccount}>
+          {signedIn ? retryCreate ? 'Retry starting a document' : 'Start writing' : 'Choose an account'}<Icon name="arrow" />
+        </button>
+      </div>
+    </section>
+    {signedIn && <section className="quick-actions">
+      <h3>Quick actions</h3>
+      <div className="quick-actions-grid">
+        <button type="button" className="quick-action" onClick={onBrowse}>
+          <span className="icon-tile"><Icon name="library" /></span>
+          <span><strong>Browse your library</strong><small>Open a document you own or one shared with you.</small></span>
+          <Icon name="arrow" />
+        </button>
+        <button type="button" className="quick-action" disabled={busy} onClick={onImport}>
+          <span className="icon-tile"><Icon name="upload" /></span>
+          <span><strong>Import a draft</strong><small>Turn a plain-text file into an editable document.</small></span>
+          <Icon name="arrow" />
+        </button>
+      </div>
+    </section>}
+  </>;
 }
 
 export function App() {
@@ -434,6 +476,10 @@ export function App() {
   const currentSession = useRef<Session | null>(null);
   const fence = useRef('');
   const root = useRef<HTMLDivElement>(null);
+  const accountSelect = useRef<HTMLSelectElement>(null);
+  const libraryTitle = useRef<HTMLHeadingElement>(null);
+  const workspaceTitle = useRef<HTMLHeadingElement>(null);
+  const focusOpenedDocument = useRef(false);
   const snapshot = useRef<(() => void) | null>(null);
   const channel = useRef<BroadcastChannel | null>(null);
   const timer = useRef<number | undefined>(undefined);
@@ -523,7 +569,14 @@ export function App() {
       }
     }
   }, [quarantine, sessionLoader]);
-  useLayoutEffect(() => { if (verified && root.current) root.current.hidden = false; }, [verified, session, list, doc]);
+  useLayoutEffect(() => {
+    if (!verified || !root.current) return;
+    root.current.hidden = false;
+    if (focusOpenedDocument.current) {
+      focusOpenedDocument.current = false;
+      workspaceTitle.current?.focus();
+    }
+  }, [verified, session, list, doc, viewKey]);
   useEffect(() => {
     fence.current = readFence();
     const received = () => { if (readFence() !== fence.current) { quarantine(); schedule(); } };
@@ -587,6 +640,7 @@ export function App() {
   }
   function showDocument(next: DocumentDetail) {
     if (context) rememberSharedDocument(context, next.access === 'reader' ? next.id : null);
+    focusOpenedDocument.current = true;
     setDoc(next);
     setViewKey(value => value + 1);
     conflict.current = false;
@@ -637,31 +691,37 @@ export function App() {
       <a href="#workspace-title" className="skip-link">Skip to workspace</a>
       <header className="topbar">
         <div className="brand"><span className="brand-mark"><Icon name="brand" /></span><div><h1>Folio</h1><p>Document workspace</p></div></div>
-        <AccountSwitcher session={session} choice={accountChoice} busy={busy} onChoiceChange={setAccountChoice} onSwitch={switchAccount} />
+        <AccountSwitcher session={session} choice={accountChoice} busy={busy} selectRef={accountSelect} onChoiceChange={setAccountChoice} onSwitch={switchAccount} />
       </header>
       <div className="layout">
-        <aside className="sidebar" aria-labelledby="library-title">
-          <div className="sidebar-heading"><p className="eyebrow">Your library</p><h2 id="library-title">Documents</h2></div>
-          <button type="button" className="primary new-button" disabled={!session?.account || busy} onClick={() => void create()}><Icon name="plus" />{createAttempt ? 'Retry create' : 'New document'}</button>
-          {createAttempt && <button type="button" onClick={() => { if (session?.account) writeAttempt(attemptKey(session.account.id, 'create'), null); setCreateAttempt(null); }}>Abandon create</button>}
-          <DocumentGroup title="Owned" documents={list.owned} selected={doc?.id} disabled={busy} onOpen={id => void open(id)} />
-          <DocumentGroup title="Shared with me" documents={list.shared} selected={doc?.id} disabled={busy} onOpen={id => void open(id)} />
+        <aside className="sidebar" aria-labelledby="library-title" data-guest={!session?.account}>
+          <div className="sidebar-heading">
+            <h2 id="library-title" ref={libraryTitle} tabIndex={-1}>Documents</h2>
+            <button type="button" className="primary new-button" disabled={!session?.account || busy} onClick={() => void create()}><Icon name="plus" />{createAttempt ? 'Retry create' : 'New document'}</button>
+            {createAttempt && <button type="button" onClick={() => { if (session?.account) writeAttempt(attemptKey(session.account.id, 'create'), null); setCreateAttempt(null); }}>Abandon create</button>}
+          </div>
+          <div className="document-groups">
+            <DocumentGroup title="Owned" documents={list.owned} selected={doc?.id} disabled={busy} onOpen={id => void open(id)} />
+            <DocumentGroup title="Shared with me" documents={list.shared} selected={doc?.id} disabled={busy} onOpen={id => void open(id)} />
+          </div>
           <form className="import" onSubmit={event => void importFile(event)} aria-label="Import document">
-            <h3>Import a text file</h3>
+            <h3><Icon name="upload" />Import a text file</h3>
             <p id="import-help">One nonempty UTF-8 .txt file, up to 256 KiB and 2,000 lines.{importAttempt && ' Select the original file to retry.'}</p>
             <label htmlFor="import-file">Import file</label>
-            <input ref={fileInput} id="import-file" name="file" type="file" accept=".txt,text/plain" aria-describedby="import-help" onChange={event => setFile(event.target.files?.[0] ?? null)} />
+            <input ref={fileInput} id="import-file" name="file" type="file" accept=".txt,text/plain" disabled={!session?.account || busy} aria-describedby="import-help" onChange={event => setFile(event.target.files?.[0] ?? null)} />
             <button type="submit" disabled={!session?.account || busy || !file}><Icon name="upload" />{pending === 'import' ? 'Importing…' : importAttempt ? 'Retry import' : 'Import'}</button>
             {importAttempt && <button type="button" onClick={() => { if (session?.account) writeAttempt(attemptKey(session.account.id, 'import'), null); setImportAttempt(null); }}>Abandon import</button>}
           </form>
         </aside>
         <main id="workspace" className="workspace">
-          <header className="workspace-heading"><p className="eyebrow">Document studio</p><h2 id="workspace-title" tabIndex={-1}>Workspace</h2></header>
+          <header className="workspace-heading"><h2 id="workspace-title" ref={workspaceTitle} tabIndex={-1}>Workspace</h2></header>
           {error && <p className="notice notice--error" role="alert"><Icon name="alert" /><span>{error}</span></p>}
-          {!session?.account ? <WorkspaceWelcome signedIn={false} /> : doc ?
+          {session?.account && doc ?
             <DocumentView key={viewKey} document={doc} accounts={session.demoAccounts} api={api} snapshot={snapshot}
               navigating={!!pending} saving={saving} setSaving={setSaving} onChanged={refreshList} onConflictChange={value => { conflict.current = value; }} /> :
-            <WorkspaceWelcome signedIn />}
+            <WorkspaceWelcome signedIn={!!session?.account} busy={busy} retryCreate={!!createAttempt} onCreate={() => void create()}
+              onChooseAccount={() => accountSelect.current?.focus()} onBrowse={() => libraryTitle.current?.focus()}
+              onImport={() => { fileInput.current?.focus(); fileInput.current?.click(); }} />}
         </main>
       </div>
     </div>
