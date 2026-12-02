@@ -1,30 +1,30 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
 import { EditorContent, useEditor, useEditorState } from '@tiptap/react';
 import type { Editor } from '@tiptap/react';
 import { documentExtensions } from '../editor.js';
 import { IDEMPOTENCY_HEADER, IMPORT_MAX_BYTES, WORKSPACE_CONTEXT_HEADER } from '../contracts.js';
-import type { Account, ApiProblem, DocumentDetail, DocumentList, DocumentSummary, SaveOutcome, Session } from '../contracts.js';
+import type { Account, DocumentDetail, DocumentList, DocumentSummary, SaveOutcome, Session } from '../contracts.js';
 import { checkpoint, discardDraft, loadDraft, markDraftPending } from './recovery.js';
 import type { Draft, SaveAttempt } from './recovery.js';
+import { createWorkspaceSessionLoader, rememberSharedDocument, request, RequestError } from './workspace-api.js';
+import { Icon, WelcomeArt, WorkspaceSymbols } from './workspace-art.js';
+import type { IconName } from './workspace-art.js';
 
-class RequestError extends Error {
-  constructor(message: string, public code: string, public status: number) { super(message); }
-}
-async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(url, { ...options, signal: options?.signal ?? AbortSignal.timeout(8_000) });
-  if (!response.ok) {
-    const problem = await response.json().catch(() => null) as ApiProblem | null;
-    throw new RequestError(problem?.error.message ?? 'Something went wrong. Please try again.', problem?.error.code ?? 'request_failed', response.status);
-  }
-  return response.status === 204 ? undefined as T : await response.json() as T;
-}
 const json = (value: unknown): RequestInit => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
 const message = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong. Please try again.';
 
 function DocumentGroup({ title, documents, selected, disabled, onOpen }: { title: string; documents: DocumentSummary[]; selected?: string; disabled: boolean; onOpen: (id: string) => void }) {
-  return <section className="document-group"><div className="group-heading"><h3>{title}</h3><span>{documents.length}</span></div>
-    {documents.length ? <ul className="document-list">{documents.map(doc => <li key={doc.id}><button type="button" className={selected === doc.id ? 'document-link selected' : 'document-link'} aria-current={selected === doc.id ? 'true' : undefined} disabled={disabled} onClick={() => onOpen(doc.id)}><span className="doc-icon" aria-hidden="true">▤</span><span><strong>{doc.title}</strong>{title === 'Shared with me' && <small>From {doc.owner.name}</small>}</span></button></li>)}</ul> : <p className="empty-list">{title === 'Owned' ? 'Your documents will appear here.' : 'Nothing shared with you yet.'}</p>}
+  return <section className="document-group">
+    <div className="group-heading"><h3>{title}</h3><span>{documents.length}</span></div>
+    {documents.length ? <ul className="document-list" role="list">{documents.map(doc => {
+      const current = selected === doc.id;
+      return <li key={doc.id}><button type="button" className="document-link" aria-current={current ? 'true' : undefined} disabled={disabled} onClick={() => onOpen(doc.id)}>
+        <Icon name="file" />
+        <span><strong>{doc.title}</strong>{title === 'Shared with me' && <small>From {doc.owner.name}</small>}</span>
+        {current && <Icon name="check" />}
+      </button></li>;
+    })}</ul> : <p className="empty-list">{title === 'Owned' ? 'Your documents will appear here.' : 'Nothing shared with you yet.'}</p>}
   </section>;
 }
 
@@ -32,13 +32,13 @@ function Toolbar({ editor }: { editor: Editor }) {
   const native = 'focusGroup' in HTMLElement.prototype;
   const [active, setActive] = useState(0);
   const state = useEditorState({ editor, selector: ({ editor: e }) => ({ bold: e.isActive('bold'), italic: e.isActive('italic'), underline: e.isActive('underline'), heading: e.isActive('heading', { level: 1 }), bullet: e.isActive('bulletList'), ordered: e.isActive('orderedList') }) });
-  const controls = [
-    { label: 'Bold', pressed: state.bold, run: () => editor.chain().focus().toggleBold().run() },
-    { label: 'Italic', pressed: state.italic, run: () => editor.chain().focus().toggleItalic().run() },
-    { label: 'Underline', pressed: state.underline, run: () => editor.chain().focus().toggleUnderline().run() },
-    { label: 'Heading', pressed: state.heading, run: () => editor.chain().focus().toggleHeading({ level: 1 }).run() },
-    { label: 'Bulleted list', pressed: state.bullet, run: () => editor.chain().focus().toggleBulletList().run() },
-    { label: 'Numbered list', pressed: state.ordered, run: () => editor.chain().focus().toggleOrderedList().run() },
+  const controls: { label: string; icon: IconName; pressed: boolean; run: () => void }[] = [
+    { label: 'Bold', icon: 'bold', pressed: state.bold, run: () => editor.chain().focus().toggleBold().run() },
+    { label: 'Italic', icon: 'italic', pressed: state.italic, run: () => editor.chain().focus().toggleItalic().run() },
+    { label: 'Underline', icon: 'underline', pressed: state.underline, run: () => editor.chain().focus().toggleUnderline().run() },
+    { label: 'Heading', icon: 'heading', pressed: state.heading, run: () => editor.chain().focus().toggleHeading({ level: 1 }).run() },
+    { label: 'Bulleted list', icon: 'bullets', pressed: state.bullet, run: () => editor.chain().focus().toggleBulletList().run() },
+    { label: 'Numbered list', icon: 'numbered', pressed: state.ordered, run: () => editor.chain().focus().toggleOrderedList().run() },
   ];
   function keyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (native) return;
@@ -54,7 +54,12 @@ function Toolbar({ editor }: { editor: Editor }) {
     else return;
     event.preventDefault(); setActive(next); buttons[next]?.focus();
   }
-  const button = (index: number) => { const item = controls[index]!; return <button key={item.label} type="button" tabIndex={native ? undefined : active === index ? 0 : -1} onFocus={() => !native && setActive(index)} onMouseDown={event => event.preventDefault()} onClick={item.run} aria-pressed={item.pressed}>{item.label}</button>; };
+  const button = (index: number) => {
+    const item = controls[index]!;
+    return <button key={item.label} type="button" aria-label={item.label} title={item.label} aria-pressed={item.pressed}
+      tabIndex={native ? undefined : active === index ? 0 : -1} onFocus={() => !native && setActive(index)}
+      onMouseDown={event => event.preventDefault()} onClick={item.run}><Icon name={item.icon} /></button>;
+  };
   return <div className="toolbar" role="toolbar" aria-label="Text formatting" aria-controls="document-content" {...{ focusgroup: 'toolbar wrap' }} onKeyDown={keyDown}>
     <div role="group" aria-label="Text style">{[0, 1, 2].map(button)}</div><span role="separator" aria-orientation="vertical" />
     <div role="group" aria-label="Paragraph style">{[3, 4, 5].map(button)}</div>
@@ -62,6 +67,101 @@ function Toolbar({ editor }: { editor: Editor }) {
 }
 
 type WorkspaceApi = { request: <T>(url: string, options?: RequestInit) => Promise<T>; valid: () => boolean; generation: number };
+
+function DocumentHeader({ document }: { document: DocumentDetail }) {
+  const owner = document.access === 'owner';
+  return <header className="editor-top">
+    <div>
+      <p className="eyebrow">{owner ? 'Your document' : 'Shared document'}</p>
+      <h3>{owner ? 'Editor' : document.title}</h3>
+      {!owner && <p className="subtle document-byline"><Icon name="lock" /><span>Read-only · Shared by {document.owner.name}</span></p>}
+    </div>
+    {owner && <span className="access-pill">Owner</span>}
+  </header>;
+}
+
+function DocumentSaveNotices({
+  receipt, recovery, limited, attempt, conflict, navigating, saving, reloading,
+  onRestore, onDiscard, onCheckSave, onRetrySave, onReload,
+}: {
+  receipt: string;
+  recovery: Draft | null;
+  limited: boolean;
+  attempt: SaveAttempt | null;
+  conflict: boolean;
+  navigating: boolean;
+  saving: boolean;
+  reloading: boolean;
+  onRestore: () => void;
+  onDiscard: () => void;
+  onCheckSave: () => void;
+  onRetrySave: (attempt: SaveAttempt) => void;
+  onReload: () => void;
+}) {
+  const saveBusy = navigating || saving;
+  return <>
+    {receipt && <p className="notice" role="status"><Icon name="check" /><span>{receipt}</span></p>}
+    {recovery && <div className="notice">
+      <Icon name="history" />
+      <div>
+        <p className="notice-title">A local draft is available for this document.</p>
+        <div className="notice-actions">
+          <button type="button" onClick={onRestore}>Restore draft</button>
+          <button type="button" onClick={onDiscard}>Discard draft</button>
+        </div>
+      </div>
+    </div>}
+    {limited && <p className="notice notice--warning" role="status"><Icon name="alert" /><span>Draft storage is unavailable. Keep this tab open to recover changes made since the last checkpoint.</span></p>}
+    {attempt && <div className="notice">
+      <Icon name="history" />
+      <div>
+        <p className="notice-title">Resolve this save</p>
+        <div className="notice-actions">
+          <button type="button" disabled={saveBusy} onClick={() => void onCheckSave()}>Check save status</button>
+          <button type="button" disabled={saveBusy} onClick={() => void onRetrySave(attempt)}>Retry save</button>
+        </div>
+      </div>
+    </div>}
+    {conflict && <div className="notice notice--warning">
+      <Icon name="alert" />
+      <div>
+        <p className="notice-title">Newer version available</p>
+        <p>Your unsaved draft stays here until you reload. Copy anything you want to keep first.</p>
+        <div className="notice-actions">
+          <button type="button" onClick={onReload} disabled={navigating || reloading}>{reloading ? 'Reloading…' : 'Reload saved version'}</button>
+        </div>
+      </div>
+    </div>}
+  </>;
+}
+
+function DocumentSharing({
+  document, accounts, recipient, navigating, sharing, onRecipientChange, onShare,
+}: {
+  document: DocumentDetail;
+  accounts: Account[];
+  recipient: string;
+  navigating: boolean;
+  sharing: boolean;
+  onRecipientChange: (recipient: string) => void;
+  onShare: (event: FormEvent) => void;
+}) {
+  return <section className="sharing">
+    <h4>Share this document</h4>
+    <p className="subtle">People you share with can read the saved version.</p>
+    <form onSubmit={onShare} aria-label="Share document">
+      <label htmlFor="recipient">Recipient</label>
+      <div className="share-row">
+        <select id="recipient" name="recipient" value={recipient} onChange={event => onRecipientChange(event.target.value)}>
+          {accounts.filter(account => account.id !== document.owner.id).map(account => <option value={account.id} key={account.id}>{account.name}</option>)}
+        </select>
+        <button type="submit" disabled={navigating || sharing || !recipient}><Icon name="share" />{sharing ? 'Sharing…' : 'Share'}</button>
+      </div>
+    </form>
+    <p className="grants" role="status"><strong>Shared with:</strong> {document.recipients.length ? document.recipients.map(account => account.name).join(', ') : 'No one yet'}</p>
+  </section>;
+}
+
 function DocumentView({ document: initial, accounts, api, snapshot, navigating, saving, setSaving, onChanged, onConflictChange }: { document: DocumentDetail; accounts: Account[]; api: WorkspaceApi; snapshot: React.MutableRefObject<(() => void) | null>; navigating: boolean; saving: boolean; setSaving: (value: boolean) => void; onChanged: () => void; onConflictChange: (conflict: boolean) => void }) {
   const [doc, setDoc] = useState(initial);
   const baseRevision = useRef(initial.revision);
@@ -75,16 +175,21 @@ function DocumentView({ document: initial, accounts, api, snapshot, navigating, 
   const [loadingRecovery, setLoadingRecovery] = useState(initial.access === 'owner');
   const recoveryPending = useRef(initial.access === 'owner');
   const [limited, setLimited] = useState(false);
-  const [status, setStatus] = useState('Saved');
+  const [saveStatus, setSaveStatus] = useState({ generation: api.generation, message: 'Saved' });
   const [receipt, setReceipt] = useState('');
   const [error, setError] = useState('');
   const [conflict, setConflict] = useState(false);
-  const [sharing, setSharing] = useState(false);
-  const [reloading, setReloading] = useState(false);
-  const [recipient, setRecipient] = useState(accounts.find(account => account.id !== initial.owner.id)?.id ?? '');
+  const [sharingGeneration, setSharingGeneration] = useState<number | null>(null);
+  const [reloadGeneration, setReloadGeneration] = useState<number | null>(null);
+  const [recipient, setRecipient] = useState(() => accounts.find(account => account.id !== initial.owner.id)?.id ?? '');
   const mounted = useRef(true);
   const ownSnapshot = useRef<() => void>(() => {});
   const checkpointTimer = useRef<number | undefined>(undefined);
+  const { generation, valid } = api;
+  const { id: documentId, owner: { id: ownerId } } = initial;
+  const sharing = sharingGeneration === generation;
+  const reloading = reloadGeneration === generation;
+  const status = attempt && saveStatus.generation !== generation ? 'Save outcome unknown' : saveStatus.message;
   const editable = initial.access === 'owner';
   const canEdit = editable && !navigating && !loadingRecovery && !recovery && !reloading;
   const editor = useEditor({
@@ -97,6 +202,9 @@ function DocumentView({ document: initial, accounts, api, snapshot, navigating, 
     },
   });
   useLayoutEffect(() => { editor?.setEditable(canEdit, false); }, [editor, canEdit]);
+  function setStatus(message: string) {
+    setSaveStatus({ generation, message });
+  }
   function markEdited() {
     edits.current++;
     dirty.current = true;
@@ -106,35 +214,35 @@ function DocumentView({ document: initial, accounts, api, snapshot, navigating, 
     clearTimeout(checkpointTimer.current);
     checkpointTimer.current = window.setTimeout(() => ownSnapshot.current(), 250);
   }
-  ownSnapshot.current = () => {
-    clearTimeout(checkpointTimer.current);
-    if (!editor || !editable || (!dirty.current && !pendingSave.current)) return;
-    const sent = pendingSave.current;
-    const content = sent?.version === edits.current ? sent.payload.content : editor.getJSON();
-    const draft: Draft = { title: titleRef.current, content, revision: baseRevision.current, version: edits.current, pending: sent, dirty: dirty.current };
-    void checkpoint(initial.owner.id, initial.id, draft).then(ok => { if (mounted.current && api.valid()) setLimited(!ok); });
-  };
-  snapshot.current = ownSnapshot.current;
+  useLayoutEffect(() => {
+    const saveDraft = () => {
+      clearTimeout(checkpointTimer.current);
+      if (!editor || !editable || (!dirty.current && !pendingSave.current)) return;
+      const sent = pendingSave.current;
+      const content = sent?.version === edits.current ? sent.payload.content : editor.getJSON();
+      const draft: Draft = { title: titleRef.current, content, revision: baseRevision.current, version: edits.current, pending: sent, dirty: dirty.current };
+      void checkpoint(ownerId, documentId, draft).then(ok => { if (mounted.current && valid()) setLimited(!ok); });
+    };
+    ownSnapshot.current = saveDraft;
+    snapshot.current = saveDraft;
+    return () => { if (snapshot.current === saveDraft) snapshot.current = null; };
+  }, [documentId, editable, editor, ownerId, snapshot, valid]);
   useEffect(() => {
     mounted.current = true;
-    return () => { ownSnapshot.current(); if (snapshot.current === ownSnapshot.current) snapshot.current = null; mounted.current = false; };
+    return () => { ownSnapshot.current(); mounted.current = false; };
   }, []);
   useEffect(() => {
     if (!recoveryPending.current) return;
     let current = true;
-    void loadDraft(initial.owner.id, initial.id).then(result => {
-      if (!current || !mounted.current || !api.valid()) return;
+    void loadDraft(ownerId, documentId).then(result => {
+      if (!current || !mounted.current || !valid()) return;
       recoveryPending.current = false;
       setRecovery(result.draft);
       setLimited(result.limited);
       setLoadingRecovery(false);
     });
     return () => { current = false; };
-  }, [api.generation, initial.id, initial.owner.id]);
-  useEffect(() => {
-    setSharing(false); setReloading(false);
-    if (pendingSave.current) setStatus('Save outcome unknown');
-  }, [api.generation]);
+  }, [documentId, ownerId, valid]);
   function restore() {
     if (!recovery || !editor) return;
     titleRef.current = recovery.title; setTitle(recovery.title);
@@ -193,55 +301,46 @@ function DocumentView({ document: initial, accounts, api, snapshot, navigating, 
   }
   async function reload() {
     if (navigating) return;
-    setReloading(true); setError('');
+    setReloadGeneration(generation); setError('');
     try {
       const latest = await api.request<DocumentDetail>(`/api/documents/${doc.id}`);
       if (!mounted.current || !api.valid()) return;
       baseRevision.current = latest.revision; setDoc(latest); setTitle(latest.title); titleRef.current = latest.title; editor?.commands.setContent(latest.content, { emitUpdate: false });
       dirty.current = false; pendingSave.current = null; setAttempt(null); clearRecovery(); edits.current++; setConflict(false); onConflictChange(false); setReceipt(''); setStatus('Saved'); onChanged();
     } catch (e) { if (mounted.current && api.valid()) setError(message(e)); }
-    finally { if (mounted.current && api.valid()) setReloading(false); }
+    finally { if (mounted.current && api.valid()) setReloadGeneration(null); }
   }
   async function share(event: FormEvent) {
     event.preventDefault(); if (navigating || sharing || !recipient) return;
-    setSharing(true); setError('');
+    setSharingGeneration(generation); setError('');
     try {
       await api.request<void>(`/api/documents/${doc.id}/grants`, json({ recipientId: recipient }));
       const latest = await api.request<DocumentDetail>(`/api/documents/${doc.id}`);
       if (mounted.current && api.valid()) setDoc(current => ({ ...current, recipients: latest.recipients }));
     } catch (e) { if (mounted.current && api.valid()) setError(message(e)); }
-    finally { if (mounted.current && api.valid()) setSharing(false); }
+    finally { if (mounted.current && api.valid()) setSharingGeneration(null); }
   }
   return <article className="editor-card">
-    <div className="editor-top"><div><p className="eyebrow">{doc.access === 'owner' ? 'YOUR DOCUMENT' : 'SHARED DOCUMENT'}</p><h2>{doc.access === 'owner' ? 'Editor' : doc.title}</h2><p className="subtle">{doc.access === 'owner' ? 'Make space for your ideas.' : `Read-only · Shared by ${doc.owner.name}`}</p></div>{doc.access === 'owner' && <span className="access-pill">Owner</span>}</div>
+    <DocumentHeader document={doc} />
+    <p className="notice notice--error" role="alert">{error && <><Icon name="alert" /><span>{error}</span></>}</p>
     {doc.access === 'owner' ? <>
       <form onSubmit={save} className="editor-form" aria-label="Edit document">
         <label htmlFor="document-title">Document title</label>
         <input id="document-title" name="title" value={title} disabled={!canEdit} onChange={event => { titleRef.current = event.target.value; setTitle(event.target.value); markEdited(); }} required />
-        <div className="content-label">Document content</div>{editor && canEdit && <Toolbar editor={editor} />}<EditorContent editor={editor} className="editor-content" />
-        <div className="save-row"><button className="primary" type="submit" disabled={!canEdit || saving || conflict || !!attempt}>{saving ? 'Saving…' : 'Save'}</button><span role="status" className="save-status">{status}</span></div>
+        <p className="field-label">Document content</p>
+        {editor && canEdit && <Toolbar editor={editor} />}
+        <EditorContent editor={editor} className="editor-content" />
+        <div className="save-row">
+          <button className="primary" type="submit" disabled={!canEdit || saving || conflict || !!attempt}><Icon name="save" />{saving ? 'Saving…' : 'Save'}</button>
+          <span role="status" className="save-status">{status}</span>
+        </div>
       </form>
-      {receipt && <p className="subtle" role="status">{receipt}</p>}
-      {recovery && <div><p>A local draft is available for this document.</p><button type="button" onClick={restore}>Restore draft</button><button type="button" onClick={clearRecovery}>Discard draft</button></div>}
-      {limited && <p role="status">Draft storage is unavailable. Keep this tab open to recover changes made since the last checkpoint.</p>}
-      {attempt && <div><button type="button" disabled={navigating || saving} onClick={() => void checkSave()}>Check save status</button><button type="button" disabled={navigating || saving} onClick={() => void sendSave(attempt)}>Retry save</button></div>}
-      {conflict && <div className="conflict"><strong>Newer version available</strong><p>Your unsaved draft stays here until you reload. Copy anything you want to keep first.</p><button type="button" onClick={reload} disabled={navigating || reloading}>{reloading ? 'Reloading…' : 'Reload saved version'}</button></div>}
-      <section className="sharing">
-        <h3>Share this document</h3>
-        <p className="subtle">People you share with can read the saved version.</p>
-        <form onSubmit={share} aria-label="Share document">
-          <label htmlFor="recipient">Recipient</label>
-          <div className="share-row">
-            <select id="recipient" name="recipient" value={recipient} onChange={event => setRecipient(event.target.value)}>
-              {accounts.filter(account => account.id !== doc.owner.id).map(account => <option value={account.id} key={account.id}>{account.name}</option>)}
-            </select>
-            <button type="submit" disabled={navigating || sharing || !recipient}>{sharing ? 'Sharing…' : 'Share'}</button>
-          </div>
-        </form>
-        <p className="grants" role="status"><strong>Shared with:</strong> {doc.recipients.length ? doc.recipients.map(account => account.name).join(', ') : 'No one yet'}</p>
-      </section>
-    </> : <><div className="reader-label">Document content</div><EditorContent editor={editor} className="editor-content reader" /></>}
-    <p className="error" role="alert">{error}</p>
+      <DocumentSaveNotices receipt={receipt} recovery={recovery} limited={limited} attempt={attempt} conflict={conflict}
+        navigating={navigating} saving={saving} reloading={reloading} onRestore={restore} onDiscard={clearRecovery}
+        onCheckSave={checkSave} onRetrySave={sendSave} onReload={reload} />
+      <DocumentSharing document={doc} accounts={accounts} recipient={recipient} navigating={navigating} sharing={sharing}
+        onRecipientChange={setRecipient} onShare={share} />
+    </> : <EditorContent editor={editor} className="editor-content reader" />}
   </article>;
 }
 
@@ -266,7 +365,56 @@ const writeAttempt = (key: string, value: string | null) => {
   try { if (value) sessionStorage.setItem(key, value); else sessionStorage.removeItem(key); } catch { /* Keep the attempt while this page lives. */ }
 };
 
+function AccountSwitcher({ session, choice, busy, onChoiceChange, onSwitch }: {
+  session: Session | null;
+  choice: string;
+  busy: boolean;
+  onChoiceChange: (choice: string) => void;
+  onSwitch: (accountId: string) => Promise<void>;
+}) {
+  const account = session?.account;
+  const disabled = !session || busy;
+  return <form className="account" aria-label="Choose demo account" onSubmit={event => { event.preventDefault(); void onSwitch(choice); }}>
+    <label htmlFor="account">Demo account</label>
+    <select id="account" name="accountId" value={choice} disabled={disabled} onChange={event => onChoiceChange(event.target.value)}>
+      <option value="">Choose an account</option>
+      {session?.demoAccounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}
+    </select>
+    <button type="submit" disabled={disabled || !choice || choice === account?.id}>Switch account</button>
+    <p>{account ? <>Active: <strong>{account.name}</strong></> : 'Demo only · not a secure sign-in'}</p>
+  </form>;
+}
+
+function WorkspaceVerificationError({ verified, message, reloadRequired, onRetry }: {
+  verified: boolean;
+  message: string;
+  reloadRequired: boolean;
+  onRetry: () => void;
+}) {
+  if (verified || !message) return null;
+  return <div className="workspace-startup notice notice--error" role="alert">
+    <Icon name="alert" />
+    <div>
+      <p>{message}</p>
+      <div className="notice-actions">{reloadRequired
+        ? <button type="button" onClick={() => location.reload()}>Reload workspace</button>
+        : <button type="button" onClick={onRetry}>Retry</button>}
+      </div>
+    </div>
+  </div>;
+}
+
+function WorkspaceWelcome({ signedIn }: { signedIn: boolean }) {
+  return <section className="welcome">
+    <WelcomeArt />
+    <p className="eyebrow">{signedIn ? 'Ready to write' : 'Get started'}</p>
+    <h3>{signedIn ? 'Every idea starts somewhere.' : 'A place for your ideas.'}</h3>
+    <p>{signedIn ? 'Open a document from your library, start a blank one, or import a text file.' : 'Choose a demo account to create, import, and share documents.'}</p>
+  </section>;
+}
+
 export function App() {
+  const [sessionLoader] = useState(createWorkspaceSessionLoader);
   const [session, setSession] = useState<Session | null>(null);
   const [accountChoice, setAccountChoice] = useState('');
   const [list, setList] = useState<DocumentList>({ owned: [], shared: [] });
@@ -284,7 +432,7 @@ export function App() {
   const listRequest = useRef(0);
   const switchFailure = useRef<{ context: string | null; message: string } | null>(null);
   const currentSession = useRef<Session | null>(null);
-  const fence = useRef(readFence());
+  const fence = useRef('');
   const root = useRef<HTMLDivElement>(null);
   const snapshot = useRef<(() => void) | null>(null);
   const channel = useRef<BroadcastChannel | null>(null);
@@ -296,7 +444,7 @@ export function App() {
   const context = session?.contextId;
   const group = requestGroup.current;
   const busy = !!pending || saving;
-  const valid = () => token === generation.current && fence.current === readFence() && currentSession.current?.contextId === context;
+  const valid = useCallback(() => token === generation.current && fence.current === readFence() && currentSession.current?.contextId === context, [context, token]);
   const api: WorkspaceApi = {
     generation: token,
     valid,
@@ -317,58 +465,67 @@ export function App() {
       }
     },
   };
-  function quarantine() {
+  const quarantine = useCallback(() => {
     snapshot.current?.(); if (root.current) root.current.hidden = true; setVerified(false); generation.current++;
+    sessionLoader.cancel();
     requestGroup.current?.abort();
     requestGroup.current = new AbortController();
     setSaving(false);
     setPending('startup');
-  }
-  function schedule() {
+  }, [sessionLoader]);
+  const schedule = useCallback(function schedule() {
     clearTimeout(timer.current);
     timer.current = window.setTimeout(() => void reconcile(), fenceDelay(readSignal(fenceKey)));
-  }
-  async function reconcile() {
-    const marker = readFence();
-    if (fenceDelay(readSignal(fenceKey)) > 0) { schedule(); return; }
-    fence.current = marker;
-    const id = ++generation.current;
-    setSaving(false);
-    try {
-      const value = await request<Session>('/api/session', { cache: 'no-store' });
-      if (id !== generation.current || marker !== readFence()) return;
-      if (value.contextId === undefined) {
-        throw new RequestError('The workspace version changed. Reload this tab to continue.', 'workspace_reload_required', 409);
-      }
-      if (currentSession.current?.contextId !== value.contextId) {
-        snapshot.current?.();
-        if (root.current) root.current.hidden = true;
-        setVerified(false);
-        setDoc(null); setList({ owned: [], shared: [] }); conflict.current = false;
-        setFile(null); if (fileInput.current) fileInput.current.value = '';
-      }
-      currentSession.current = value; setSession(value); setAccountChoice(value.account?.id ?? '');
-      setCreateAttempt(value.account ? readAttempt(attemptKey(value.account.id, 'create')) : null);
-      const storedImport = value.account ? readAttempt(attemptKey(value.account.id, 'import')) : null;
-      try { setImportAttempt(storedImport ? JSON.parse(storedImport) as { id: string; identity: string } : null); } catch { setImportAttempt(null); }
-      if (value.account && value.contextId) {
-        const documents = await request<DocumentList>('/api/documents', { headers: { [WORKSPACE_CONTEXT_HEADER]: value.contextId } });
+    async function reconcile() {
+      const marker = readFence();
+      if (fenceDelay(readSignal(fenceKey)) > 0) { schedule(); return; }
+      fence.current = marker;
+      const id = ++generation.current;
+      setSaving(false);
+      try {
+        const result = await sessionLoader.load(value => {
+          if (id !== generation.current || marker !== readFence()) return false;
+          if (value.contextId === undefined) {
+            throw new RequestError('The workspace version changed. Reload this tab to continue.', 'workspace_reload_required', 409);
+          }
+          if (currentSession.current?.contextId !== value.contextId) {
+            snapshot.current?.();
+            if (root.current) root.current.hidden = true;
+            setVerified(false);
+            setDoc(null); setList({ owned: [], shared: [] }); conflict.current = false;
+            setFile(null); if (fileInput.current) fileInput.current.value = '';
+          }
+          currentSession.current = value; setSession(value); setAccountChoice(value.account?.id ?? '');
+          setCreateAttempt(value.account ? readAttempt(attemptKey(value.account.id, 'create')) : null);
+          const storedImport = value.account ? readAttempt(attemptKey(value.account.id, 'import')) : null;
+          try { setImportAttempt(storedImport ? JSON.parse(storedImport) as { id: string; identity: string } : null); } catch { setImportAttempt(null); }
+          return true;
+        });
+        if (!result || id !== generation.current || marker !== readFence()) return;
+        const { session: value, documents, reader } = result;
+        if (documents) {
+          setList(documents);
+        }
+        if (reader !== undefined) {
+          setDoc(reader);
+          setViewKey(value => value + 1);
+          if (!reader && value.contextId) rememberSharedDocument(value.contextId, null);
+        }
+        setError(switchFailure.current?.context === value.contextId ? switchFailure.current.message : '');
+        switchFailure.current = null;
+        setReloadRequired(false); setPending(''); setVerified(true);
+      } catch (e) {
         if (id !== generation.current || marker !== readFence()) return;
-        setList(documents);
+        const reload = e instanceof RequestError && e.code === 'workspace_reload_required';
+        if (reload) quarantine();
+        setReloadRequired(reload);
+        setError(!reload && switchFailure.current?.context === (currentSession.current?.contextId ?? null) ? switchFailure.current.message : message(e)); setPending('');
       }
-      setError(switchFailure.current?.context === value.contextId ? switchFailure.current.message : '');
-      switchFailure.current = null;
-      setReloadRequired(false); setPending(''); setVerified(true);
-    } catch (e) {
-      if (id !== generation.current || marker !== readFence()) return;
-      const reload = e instanceof RequestError && e.code === 'workspace_reload_required';
-      if (reload) quarantine();
-      setReloadRequired(reload);
-      setError(!reload && switchFailure.current?.context === (currentSession.current?.contextId ?? null) ? switchFailure.current.message : message(e)); setPending('');
     }
-  }
+  }, [quarantine, sessionLoader]);
   useLayoutEffect(() => { if (verified && root.current) root.current.hidden = false; }, [verified, session, list, doc]);
   useEffect(() => {
+    fence.current = readFence();
     const received = () => { if (readFence() !== fence.current) { quarantine(); schedule(); } };
     const storage = (event: StorageEvent) => { if (event.key === fenceKey || event.key === settlementKey || event.key === null) received(); };
     const show = () => { if (document.visibilityState === 'visible') { quarantine(); schedule(); } };
@@ -384,8 +541,17 @@ export function App() {
     window.addEventListener('storage', storage); window.addEventListener('pagehide', quarantine);
     window.addEventListener('pageshow', show); document.addEventListener('visibilitychange', visibility);
     if (root.current) root.current.hidden = true; schedule();
-    return () => { generation.current++; clearTimeout(timer.current); channel.current?.close(); window.removeEventListener('storage', storage); window.removeEventListener('pagehide', quarantine); window.removeEventListener('pageshow', show); document.removeEventListener('visibilitychange', visibility); };
-  }, []);
+    return () => {
+      generation.current++;
+      clearTimeout(timer.current);
+      sessionLoader.cancel();
+      channel.current?.close();
+      window.removeEventListener('storage', storage);
+      window.removeEventListener('pagehide', quarantine);
+      window.removeEventListener('pageshow', show);
+      document.removeEventListener('visibilitychange', visibility);
+    };
+  }, [quarantine, schedule, sessionLoader]);
   function refreshList() {
     const id = ++listRequest.current;
     void api.request<DocumentList>('/api/documents').then(value => { if (api.valid() && id === listRequest.current) setList(value); }).catch(e => { if (api.valid() && id === listRequest.current) setError(message(e)); });
@@ -419,10 +585,16 @@ export function App() {
       schedule();
     }
   }
+  function showDocument(next: DocumentDetail) {
+    if (context) rememberSharedDocument(context, next.access === 'reader' ? next.id : null);
+    setDoc(next);
+    setViewKey(value => value + 1);
+    conflict.current = false;
+  }
   async function open(id: string) {
     if (busy || !canLeave()) return;
     setPending('open'); setError('');
-    try { const next = await api.request<DocumentDetail>(`/api/documents/${id}`); if (api.valid()) { setDoc(next); setViewKey(value => value + 1); conflict.current = false; } }
+    try { const next = await api.request<DocumentDetail>(`/api/documents/${id}`); if (api.valid()) showDocument(next); }
     catch (e) { if (api.valid()) setError(message(e)); }
     finally { if (api.valid()) setPending(''); }
   }
@@ -433,7 +605,7 @@ export function App() {
     setCreateAttempt(id); writeAttempt(key, id); setPending('create'); setError('');
     try {
       const next = await api.request<DocumentDetail>('/api/documents', { method: 'POST', headers: { [IDEMPOTENCY_HEADER]: id } });
-      if (api.valid()) { writeAttempt(key, null); setCreateAttempt(null); setDoc(next); setViewKey(value => value + 1); conflict.current = false; refreshList(); }
+      if (api.valid()) { writeAttempt(key, null); setCreateAttempt(null); showDocument(next); refreshList(); }
     } catch (e) {
       if (api.valid()) { if (e instanceof RequestError && e.status >= 400 && e.status < 500) { writeAttempt(key, null); setCreateAttempt(null); } setError(message(e)); }
     } finally { if (api.valid()) setPending(''); }
@@ -453,15 +625,46 @@ export function App() {
       setImportAttempt(attempt); writeAttempt(key, JSON.stringify(attempt));
       const data = new FormData(); data.append('file', file); data.append('filename', file.name);
       const next = await api.request<DocumentDetail>('/api/import', { method: 'POST', body: data, headers: { [IDEMPOTENCY_HEADER]: attempt.id } });
-      if (api.valid()) { writeAttempt(key, null); setImportAttempt(null); setDoc(next); setViewKey(value => value + 1); conflict.current = false; setFile(null); if (fileInput.current) fileInput.current.value = ''; refreshList(); }
+      if (api.valid()) { writeAttempt(key, null); setImportAttempt(null); showDocument(next); setFile(null); if (fileInput.current) fileInput.current.value = ''; refreshList(); }
     } catch (e) {
       if (api.valid()) { if (e instanceof RequestError && e.status >= 400 && e.status < 500) { writeAttempt(key, null); setImportAttempt(null); } setError(message(e)); }
     } finally { if (api.valid()) setPending(''); }
   }
-  return <><p role="status" hidden={pending !== 'startup'}>Verifying your workspace…</p><div className="app" ref={root} hidden><a href="#workspace" className="skip-link">Skip to workspace</a><header className="topbar"><div className="brand"><span className="brand-mark" aria-hidden="true">F</span><div><h1>Folio</h1><p>YOUR DOCUMENT WORKSPACE</p></div></div><form className="account" aria-label="Choose demo account" onSubmit={event => { event.preventDefault(); void switchAccount(accountChoice); }}><label htmlFor="account">Demo account</label><select id="account" name="accountId" value={accountChoice} disabled={!session || busy} onChange={event => setAccountChoice(event.target.value)}><option value="">Choose an account</option>{session?.demoAccounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}</select><button type="submit" disabled={!session || busy || !accountChoice || accountChoice === session.account?.id}>Switch account</button><span>{session?.account ? `Active: ${session.account.name}` : 'Demo only · not a secure sign-in'}</span></form></header>
-    <div className="layout"><aside className="sidebar"><div className="sidebar-heading"><div><p className="eyebrow">YOUR LIBRARY</p><h2>Documents</h2></div></div><button type="button" className="primary new-button" disabled={!session?.account || busy} onClick={() => void create()}><span aria-hidden="true">+ </span><span>{createAttempt ? 'Retry create' : 'New document'}</span></button>{createAttempt && <button type="button" onClick={() => { if (session?.account) writeAttempt(attemptKey(session.account.id, 'create'), null); setCreateAttempt(null); }}>Abandon create</button>}<DocumentGroup title="Owned" documents={list.owned} selected={doc?.id} disabled={busy} onOpen={id => void open(id)} /><DocumentGroup title="Shared with me" documents={list.shared} selected={doc?.id} disabled={busy} onOpen={id => void open(id)} />
-      <form className="import" onSubmit={event => void importFile(event)} aria-label="Import document"><h3>Bring your words</h3><p id="import-help">One nonempty UTF-8 .txt file, up to 256 KiB and 2,000 lines.{importAttempt && ' Select the original file to retry.'}</p><label htmlFor="import-file">Import file</label><input ref={fileInput} id="import-file" name="file" type="file" accept=".txt,text/plain" aria-describedby="import-help" onChange={event => setFile(event.target.files?.[0] ?? null)} /><button type="submit" disabled={!session?.account || busy || !file}>{pending === 'import' ? 'Importing…' : importAttempt ? 'Retry import' : 'Import'}</button>{importAttempt && <button type="button" onClick={() => { if (session?.account) writeAttempt(attemptKey(session.account.id, 'import'), null); setImportAttempt(null); }}>Abandon import</button>}</form></aside>
-      <main id="workspace" className="workspace"><div className="workspace-heading"><div><p className="eyebrow">A LITTLE ROOM TO THINK</p><h2>Workspace</h2></div><span className="workspace-note">Write simply. Share thoughtfully.</span></div>{error && <p className="global-error" role="alert">{error}</p>}{!session?.account ? <div className="welcome"><span className="welcome-symbol" aria-hidden="true">✳</span><h2>A place for your ideas.</h2><p>Choose a demo account to create, import, and share documents.</p></div> : doc ? <DocumentView key={viewKey} document={doc} accounts={session.demoAccounts} api={api} snapshot={snapshot} navigating={!!pending} saving={saving} setSaving={setSaving} onChanged={refreshList} onConflictChange={value => { conflict.current = value; }} /> : <div className="welcome"><span className="welcome-symbol" aria-hidden="true">✳</span><h2>Every idea starts somewhere.</h2><p>Choose a document from your library, start a new one, or import a text file.</p></div>}</main></div></div>{!verified && error && <div role="alert">{error} {reloadRequired
-      ? <button type="button" onClick={() => location.reload()}>Reload workspace</button>
-      : <button type="button" onClick={() => { setPending('startup'); schedule(); }}>Retry</button>}</div>}</>;
+  return <>
+    <WorkspaceSymbols />
+    <p className="workspace-startup" role="status" hidden={pending !== 'startup'}>Verifying your workspace…</p>
+    <div className="app" ref={root} hidden>
+      <a href="#workspace-title" className="skip-link">Skip to workspace</a>
+      <header className="topbar">
+        <div className="brand"><span className="brand-mark"><Icon name="brand" /></span><div><h1>Folio</h1><p>Document workspace</p></div></div>
+        <AccountSwitcher session={session} choice={accountChoice} busy={busy} onChoiceChange={setAccountChoice} onSwitch={switchAccount} />
+      </header>
+      <div className="layout">
+        <aside className="sidebar" aria-labelledby="library-title">
+          <div className="sidebar-heading"><p className="eyebrow">Your library</p><h2 id="library-title">Documents</h2></div>
+          <button type="button" className="primary new-button" disabled={!session?.account || busy} onClick={() => void create()}><Icon name="plus" />{createAttempt ? 'Retry create' : 'New document'}</button>
+          {createAttempt && <button type="button" onClick={() => { if (session?.account) writeAttempt(attemptKey(session.account.id, 'create'), null); setCreateAttempt(null); }}>Abandon create</button>}
+          <DocumentGroup title="Owned" documents={list.owned} selected={doc?.id} disabled={busy} onOpen={id => void open(id)} />
+          <DocumentGroup title="Shared with me" documents={list.shared} selected={doc?.id} disabled={busy} onOpen={id => void open(id)} />
+          <form className="import" onSubmit={event => void importFile(event)} aria-label="Import document">
+            <h3>Import a text file</h3>
+            <p id="import-help">One nonempty UTF-8 .txt file, up to 256 KiB and 2,000 lines.{importAttempt && ' Select the original file to retry.'}</p>
+            <label htmlFor="import-file">Import file</label>
+            <input ref={fileInput} id="import-file" name="file" type="file" accept=".txt,text/plain" aria-describedby="import-help" onChange={event => setFile(event.target.files?.[0] ?? null)} />
+            <button type="submit" disabled={!session?.account || busy || !file}><Icon name="upload" />{pending === 'import' ? 'Importing…' : importAttempt ? 'Retry import' : 'Import'}</button>
+            {importAttempt && <button type="button" onClick={() => { if (session?.account) writeAttempt(attemptKey(session.account.id, 'import'), null); setImportAttempt(null); }}>Abandon import</button>}
+          </form>
+        </aside>
+        <main id="workspace" className="workspace">
+          <header className="workspace-heading"><p className="eyebrow">Document studio</p><h2 id="workspace-title" tabIndex={-1}>Workspace</h2></header>
+          {error && <p className="notice notice--error" role="alert"><Icon name="alert" /><span>{error}</span></p>}
+          {!session?.account ? <WorkspaceWelcome signedIn={false} /> : doc ?
+            <DocumentView key={viewKey} document={doc} accounts={session.demoAccounts} api={api} snapshot={snapshot}
+              navigating={!!pending} saving={saving} setSaving={setSaving} onChanged={refreshList} onConflictChange={value => { conflict.current = value; }} /> :
+            <WorkspaceWelcome signedIn />}
+        </main>
+      </div>
+    </div>
+    <WorkspaceVerificationError verified={verified} message={error} reloadRequired={reloadRequired} onRetry={() => { setPending('startup'); schedule(); }} />
+  </>;
 }

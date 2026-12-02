@@ -121,7 +121,7 @@ export function documents(pool: Database, requireActor: (request: FastifyRequest
     return { ...summary(row, { id: row.owner_id, name: row.owner_name }), access: row.access, content, revision: row.revision, recipients };
   }
 
-  async function create(actor: Account, title = 'Untitled', content: JSONContent = blank, attempt: string, kind: 'create' | 'import' = 'create', inputFingerprint?: string): Promise<DocumentDetail> {
+  async function create(actor: Account, title = 'Untitled', content: JSONContent = blank, attempt: string, kind: 'create' | 'import' = 'create', inputFingerprint?: string, legacyFingerprint?: string): Promise<DocumentDetail> {
     const { serialized } = serializeContent(content);
     const digest = inputFingerprint ?? fingerprint({ title, content });
     const id = await pool.transaction(async client => {
@@ -129,10 +129,10 @@ export function documents(pool: Database, requireActor: (request: FastifyRequest
       const inserted = await client.query(`INSERT INTO write_receipts (actor_id, kind, attempt_id, fingerprint, document_id)
         VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING RETURNING document_id`, [actor.id, kind, attempt, digest, documentId]);
       if (!inserted.rowCount) {
-        const existing = await client.query<{ fingerprint: string; document_id: string }>(
+        const { rows: [existing] } = await client.query<{ fingerprint: string; document_id: string }>(
           'SELECT fingerprint, document_id FROM write_receipts WHERE actor_id = $1 AND kind = $2 AND attempt_id = $3', [actor.id, kind, attempt]);
-        if (existing.rows[0]!.fingerprint !== digest) receiptConflict();
-        return existing.rows[0]!.document_id;
+        if (!existing || (existing.fingerprint !== digest && existing.fingerprint !== legacyFingerprint)) receiptConflict();
+        return existing.document_id;
       }
       await client.query('INSERT INTO documents (id, owner_id, title, content) VALUES ($1, $2, $3, $4)', [documentId, actor.id, title, serialized]);
       return documentId;

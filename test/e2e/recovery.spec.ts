@@ -169,6 +169,130 @@ test('restored draft keeps its stale base revision', async ({ page, context }) =
   await editor.close();
 });
 
+function draftPointer(page: Page) {
+  return page.evaluate(() => {
+    const key = Object.keys(sessionStorage).find(key => key.startsWith('folio-draft:'));
+    return key ? sessionStorage.getItem(key)?.split('\n', 1)[0] ?? null : null;
+  });
+}
+
+function storedDraftTitle(page: Page, checkpoint: string) {
+  return page.evaluate(id => new Promise<string | null>((resolve, reject) => {
+    const open = indexedDB.open('folio-drafts', 1);
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const read = db.transaction('drafts').objectStore('drafts').get(id);
+      read.onsuccess = () => resolve(read.result?.title ?? null);
+      read.onerror = () => reject(read.error);
+      db.close();
+    };
+  }), checkpoint);
+}
+
+test('discard after reload removes the persisted draft body', async ({ page }) => {
+  const name = unique('Discarded checkpoint');
+  await start(page);
+  await create(page, name, 'Saved text');
+  await title(page).fill('Unpublished title');
+  await expect.poll(() => draftPointer(page)).not.toBeNull();
+  const checkpoint = (await draftPointer(page))!;
+  expect(await storedDraftTitle(page, checkpoint)).toBe('Unpublished title');
+
+  await page.reload();
+  await open(page, name);
+  await button(page, 'Discard draft').click();
+  await expect(title(page)).toHaveValue(name);
+  await expect.poll(() => draftPointer(page)).toBeNull();
+  await expect.poll(() => storedDraftTitle(page, checkpoint)).toBeNull();
+});
+
+for (const discardOpenerFirst of [false, true]) {
+  test(`discard in the ${discardOpenerFirst ? 'opener' : 'opened tab'} preserves the other tab's checkpoint`, async ({ page }) => {
+    const name = unique('Shared checkpoint');
+    await start(page);
+    await create(page, name, 'Saved text');
+    await title(page).fill('Unpublished title');
+    await expect.poll(() => draftPointer(page)).not.toBeNull();
+    const checkpoint = (await draftPointer(page))!;
+    const [opened] = await Promise.all([
+      page.waitForEvent('popup'),
+      page.evaluate(() => { window.open('/', '_blank'); }),
+    ]);
+    await expect(opened.getByText('Active: Avery Chen')).toBeVisible();
+    expect(await draftPointer(opened)).toBe(checkpoint);
+
+    const [first, last] = discardOpenerFirst ? [page, opened] : [opened, page];
+    await first.reload();
+    await open(first, name);
+    await button(first, 'Discard draft').click();
+    await expect(title(first)).toHaveValue(name);
+    await expect.poll(() => draftPointer(first)).toBeNull();
+
+    await last.reload();
+    await open(last, name);
+    await expect(button(last, 'Restore draft')).toBeVisible();
+    expect(await storedDraftTitle(last, checkpoint)).toBe('Unpublished title');
+    await button(last, 'Discard draft').click();
+    await expect.poll(() => storedDraftTitle(last, checkpoint)).toBeNull();
+    await opened.close();
+  });
+}
+
+for (const blockSessionCopy of [false, true]) {
+  test(`an inherited draft survives discard before the new tab loads${blockSessionCopy ? ' when the session copy exceeds quota' : ''}`, async ({ page }) => {
+    if (blockSessionCopy) {
+      await page.addInitScript(() => {
+        const setItem = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key, value) {
+          if (this === sessionStorage && key.startsWith('folio-draft:') && value.includes('\n')) {
+            throw new DOMException('Draft copy exceeds the quota', 'QuotaExceededError');
+          }
+          return setItem.call(this, key, value);
+        };
+      });
+    }
+    const name = unique('Delayed draft');
+    await start(page);
+    await create(page, name, 'Saved text');
+    await title(page).fill('Unpublished title');
+    await formatHeading(page, 'Unpublished formatted text');
+    await expect.poll(() => draftPointer(page)).not.toBeNull();
+    const checkpoint = (await draftPointer(page))!;
+    const [opened] = await Promise.all([
+      page.waitForEvent('popup'),
+      page.evaluate(() => { window.open('about:blank', '_blank'); }),
+    ]);
+    expect(await draftPointer(opened)).toBe(checkpoint);
+
+    const intercepted = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    await opened.route('**/?draft-load=paused', async route => {
+      intercepted.resolve();
+      await resume.promise;
+      await route.continue();
+    });
+    const loading = opened.goto('/?draft-load=paused');
+    try {
+      await intercepted.promise;
+      await page.reload();
+      await open(page, name);
+      await button(page, 'Discard draft').click();
+      await expect.poll(() => draftPointer(page)).toBeNull();
+      if (blockSessionCopy) expect(await storedDraftTitle(page, checkpoint)).toBe('Unpublished title');
+      else await expect.poll(() => storedDraftTitle(page, checkpoint)).toBeNull();
+    } finally {
+      resume.resolve();
+      await loading;
+    }
+    await open(opened, name);
+    await button(opened, 'Restore draft').click();
+    await expect(title(opened)).toHaveValue('Unpublished title');
+    await expect(content(opened).locator('h1')).toHaveText('Unpublished formatted text');
+    await opened.close();
+  });
+}
+
 test('failed draft checkpoint keeps edits in memory and protects the last completed checkpoint', async ({ page }) => {
   await page.addInitScript(() => {
     const put = IDBObjectStore.prototype.put;

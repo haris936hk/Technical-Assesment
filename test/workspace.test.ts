@@ -77,15 +77,16 @@ function save(detail: DocumentDetail, title: string, content = detail.content, c
   return app.inject({ method: 'PUT', url: '/api/documents/' + detail.id, headers: { ...headers(cookie), [IDEMPOTENCY_HEADER]: attempt }, payload: { title, content, revision: detail.revision } });
 }
 
-async function upload(files: [string, string | Uint8Array][], cookie = ownerCookie, attempt = randomUUID(), context?: string) {
+async function upload(files: [string, string | Uint8Array][], cookie = ownerCookie, attempt = randomUUID(), options?: { context?: string; filename?: string }) {
   const form = new FormData();
   for (const [name, data] of files) {
     form.append('file', new Blob([typeof data === 'string' ? data : Uint8Array.from(data)], { type: 'text/plain' }), name);
   }
+  if (options?.filename !== undefined) form.append('filename', options.filename);
   const body = new Response(form);
   return app.inject({
     method: 'POST', url: '/api/import',
-    headers: { ...headers(cookie), [IDEMPOTENCY_HEADER]: attempt, ...(context === undefined ? {} : { [WORKSPACE_CONTEXT_HEADER]: context }), 'content-type': body.headers.get('content-type')! },
+    headers: { ...headers(cookie), [IDEMPOTENCY_HEADER]: attempt, ...(options?.context === undefined ? {} : { [WORKSPACE_CONTEXT_HEADER]: options.context }), 'content-type': body.headers.get('content-type')! },
     payload: Buffer.from(await body.arrayBuffer()),
   });
 }
@@ -158,7 +159,7 @@ it('fences old contexts and serializes competing switches', async () => {
   contexts.set(rotated, winner.json<Session>().contextId!);
   const before = await list(rotated);
   const staleCreate = await app.inject({ method: 'POST', url: '/api/documents', headers: { ...headers(rotated), [WORKSPACE_CONTEXT_HEADER]: oldContext } });
-  const staleImport = await upload([['old.txt', 'old data']], rotated, randomUUID(), oldContext);
+  const staleImport = await upload([['old.txt', 'old data']], rotated, randomUUID(), { context: oldContext });
   for (const response of [staleCreate, staleImport]) {
     assert.equal(response.statusCode, 409);
     assert.equal(response.json().error.code, 'session_changed');
@@ -280,10 +281,50 @@ describe('plain-text import', () => {
     assert.deepEqual(draft.content.content?.map((node) => node.content?.[0]?.text ?? ''), ['café <b>📎</b>', '', 'last', '']);
   });
 
-  it('restores quotation marks escaped by FormData', async () => {
-    const imported = await upload([['Q4 "final".txt', 'Quarterly notes']]);
+  it('preserves literal %22 in the multipart filename when no filename field is provided', async () => {
+    const imported = await upload([['Version %22.txt', 'Release notes']]);
     assert.equal(imported.statusCode, 201, imported.body);
-    assert.equal((await read(imported.json<DocumentDetail>().id)).title, 'Q4 "final"');
+    assert.equal((await read(imported.json<DocumentDetail>().id)).title, 'Version %22');
+  });
+
+  it('preserves quotation marks from the explicit filename field', async () => {
+    const filename = 'Version ".txt';
+    const imported = await upload([[filename, 'Release notes']], undefined, undefined, { filename });
+    assert.equal(imported.statusCode, 201, imported.body);
+    assert.equal((await read(imported.json<DocumentDetail>().id)).title, 'Version "');
+  });
+
+  it('replays a legacy file-only import receipt with an escaped filename', async () => {
+    const key = randomUUID();
+    const filename = 'Version %22.txt';
+    const text = 'Release notes';
+    const legacyTitle = 'Version "';
+    const before = (await list()).owned.length;
+    const original = await upload([[filename, text]], ownerCookie, key, { filename: legacyTitle + '.txt' });
+    assert.equal(original.statusCode, 201, original.body);
+    const id = original.json<DocumentDetail>().id;
+    const legacyDigest = createHash('sha256').update(JSON.stringify(legacyTitle)).update('\0').update(text).digest('hex');
+    await pool.query("UPDATE write_receipts SET fingerprint = $1 WHERE kind = 'import' AND document_id = $2", [legacyDigest, id]);
+
+    const retried = await upload([[filename, text]], ownerCookie, key);
+    assert.equal(retried.statusCode, 201, retried.body);
+    assert.equal(retried.json<DocumentDetail>().id, id);
+    assert.equal(retried.json<DocumentDetail>().title, legacyTitle);
+    const changed = await upload([[filename, text + '!']], ownerCookie, key);
+    assert.equal(changed.statusCode, 409);
+    assert.equal(changed.json().error.code, 'idempotency_conflict');
+    assert.equal((await list()).owned.length, before + 1);
+  });
+
+  it('distinguishes literal %22 from an explicit quote in new import receipts', async () => {
+    const key = randomUUID();
+    const filename = 'Version %22.txt';
+    const text = 'Release notes';
+    const original = await upload([[filename, text]], ownerCookie, key, { filename: 'Version ".txt' });
+    assert.equal(original.statusCode, 201, original.body);
+    const changed = await upload([[filename, text]], ownerCookie, key);
+    assert.equal(changed.statusCode, 409);
+    assert.equal(changed.json().error.code, 'idempotency_conflict');
   });
 
   it('preserves UTF-8 text that contains a NUL character through storage and a later save', async () => {

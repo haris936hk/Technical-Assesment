@@ -14,7 +14,20 @@ Open [http://localhost:3000](http://localhost:3000). If the port is in use, run 
 
 The app is published on loopback only. PostgreSQL stores documents, accounts, and sharing grants in a named volume. `docker compose down` keeps the volume; `docker compose down --volumes` **deletes** the demo's data. To run the migration and seed job again without rebuilding, use `docker compose run --rm migrate`; already-applied migrations are skipped.
 
-For development with `npm run dev` and `npm run dev:api`, open [http://localhost:5173](http://localhost:5173). The API accepts writes from that origin by default in development. Set `APP_ORIGIN` if you serve the client on a different origin.
+### Run the development servers
+
+Install Node.js 24+ and start PostgreSQL 17 with a development database. Leave ports 3000 and 5173 available for the API and Vite. Set `DATABASE_URL` to a TCP connection string for a role that can create tables in that database. For example, with a local database and role both named `workspace`, run these commands in the API terminal.
+
+```sh
+npm ci
+export DATABASE_URL=postgres://workspace:workspace@localhost:5432/workspace
+export DEMO_ACCOUNTS=true
+npm run build
+npm run migrate
+npm run dev:api
+```
+
+`npm run migrate` applies the schema and seeds the demo accounts when `DEMO_ACCOUNTS=true`. In a second terminal, run `npm run dev` and open [http://localhost:5173](http://localhost:5173). Vite proxies API requests to port 3000. The API accepts writes from the Vite origin by default. Set `APP_ORIGIN` if you serve the client on a different origin.
 
 ## Try the two accounts
 

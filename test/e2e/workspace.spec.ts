@@ -90,8 +90,8 @@ test('authors, imports, shares, and reopens after an app and database restart', 
     await reader.goto('/');
     await switchAccount(reader, 'Jordan Lee');
 
-    async function openAsReader() {
-      await library(reader, 'Shared with me').getByRole('button', { name: new RegExp(latestName) }).click();
+    const sharedLink = (name: string) => library(reader, 'Shared with me').getByRole('button', { name: name + ' From Avery Chen', exact: true });
+    async function expectReaderContent() {
       await expect(reader.getByText(/Read-only.*Shared by Avery Chen/)).toBeVisible();
       await expect(reader.getByRole('heading', { name: 'Release notes', exact: true })).toBeVisible();
       for (const [selector, text] of [['strong', 'Summary'], ['em', 'Details'], ['u', 'Schedule'], ['ul li', 'First bullet'], ['ol li', 'First step']]) {
@@ -104,9 +104,11 @@ test('authors, imports, shares, and reopens after an app and database restart', 
       await expect(reader.getByLabel('Recipient', { exact: true })).toHaveCount(0);
     }
 
-    await openAsReader();
+    await sharedLink(latestName).click();
+    await expectReaderContent();
     // The grant is not renewed: the reader must fetch the owner's later revision.
-    await title(page).fill(latestName + ' updated');
+    const updatedName = (latestName.replaceAll(' ', '-') + '-').padEnd(224, 'W');
+    await title(page).fill(updatedName);
     await content(page).getByText('Summary', { exact: true }).click();
     await content(page).press('End');
     await content(page).press('Enter');
@@ -114,20 +116,20 @@ test('authors, imports, shares, and reopens after an app and database restart', 
     await page.getByRole('button', { name: 'Heading', exact: true }).click();
     await save(page);
     await expect(page.getByText('Shared with: Jordan Lee')).toBeVisible();
+    await reader.setViewportSize({ width: 375, height: 812 });
     await reader.reload();
-    await library(reader, 'Shared with me').getByRole('button', { name: new RegExp(latestName + ' updated') }).click();
-    await expect(reader.getByRole('heading', { name: latestName + ' updated', exact: true })).toBeVisible();
+    await expect(sharedLink(updatedName)).toHaveAttribute('aria-current', 'true');
+    await expect(reader.getByRole('heading', { name: updatedName, exact: true })).toBeVisible();
     await expect(reader.locator('#document-content h1').filter({ hasText: 'Later revision' })).toBeVisible();
+    expect(await reader.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
     await expect(reader.getByRole('button', { name: 'Share', exact: true })).toHaveCount(0);
     await expect(reader.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0);
     await expect(reader.getByText('Shared with:', { exact: false })).toHaveCount(0);
-    await reader.reload();
-    await library(reader, 'Shared with me').getByRole('button', { name: new RegExp(latestName + ' updated') }).click();
-    await expect(reader.locator('#document-content h1').filter({ hasText: 'Later revision' })).toBeVisible();
     await title(page).fill(latestName);
     await save(page);
     await reader.reload();
-    await openAsReader();
+    await expect(sharedLink(latestName)).toHaveAttribute('aria-current', 'true');
+    await expectReaderContent();
     await run('docker', ['compose', '-p', project, 'restart', 'db', 'app'], composeOptions);
     await run('docker', ['compose', '-p', project, 'up', '--wait', '--wait-timeout', '25'], composeOptions);
     await page.context().clearCookies();
@@ -140,8 +142,84 @@ test('authors, imports, shares, and reopens after an app and database restart', 
     await page.screenshot({ path: info.outputPath('workspace.png'), fullPage: true });
     await reader.goto('/');
     await switchAccount(reader, 'Jordan Lee');
-    await openAsReader();
+    await sharedLink(latestName).click();
+    await expectReaderContent();
   } finally {
     await readerContext.close();
   }
+});
+
+test('navigates the editor and formats text using only the keyboard', async ({ page }) => {
+  await page.goto('/');
+  await switchAccount(page, 'Avery Chen');
+  await page.getByRole('button', { name: 'New document', exact: true }).click();
+  await expect(title(page)).toBeEditable();
+  await page.emulateMedia({ forcedColors: 'active' });
+
+  const skip = page.getByRole('link', { name: 'Skip to workspace' });
+  await skip.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { name: 'Workspace', exact: true })).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(title(page)).toBeFocused();
+
+  const toolbar = page.getByRole('toolbar', { name: 'Text formatting' });
+  const bold = toolbar.getByRole('button', { name: 'Bold', exact: true });
+  const italic = toolbar.getByRole('button', { name: 'Italic', exact: true });
+  const numbered = toolbar.getByRole('button', { name: 'Numbered list', exact: true });
+  for (const name of ['Bold', 'Italic', 'Underline', 'Heading', 'Bulleted list', 'Numbered list']) {
+    await expect(toolbar.getByRole('button', { name, exact: true })).toBeVisible();
+  }
+  await page.keyboard.press('Tab');
+  await expect(bold).toBeFocused();
+  await expect(bold).toHaveCSS('outline-style', 'solid');
+  await page.keyboard.press('ArrowLeft');
+  await expect(numbered).toBeFocused();
+  await page.keyboard.press('Home');
+  await expect(bold).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(numbered).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
+  await expect(italic).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(content(page)).toBeFocused();
+
+  await page.keyboard.press('Shift+Tab');
+  await expect(italic).toBeFocused();
+  await page.keyboard.press('Home');
+  await page.keyboard.press('Enter');
+  await expect(content(page)).toBeFocused();
+  await page.keyboard.insertText('A keyboard-formatted note');
+  await expect(content(page).locator('strong')).toHaveText('A keyboard-formatted note');
+  await expect(bold).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('reflows a populated editor and long import filename at 320 CSS pixels', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto('/');
+  await switchAccount(page, 'Avery Chen');
+  await page.getByRole('button', { name: 'New document', exact: true }).click();
+  const name = `Notes-${randomUUID()}-${'W'.repeat(175)}`;
+  await title(page).fill(name);
+  await content(page).fill('Long'.repeat(120));
+  await save(page);
+  const selected = library(page, 'Owned').getByRole('button', { name, exact: true });
+  await expect(selected).toHaveAttribute('aria-current', 'true');
+
+  const stem = `Import-${'m'.repeat(210)}`;
+  await file(page).setInputFiles({ name: `${stem}.txt`, mimeType: 'text/plain', buffer: Buffer.from('Imported at a narrow viewport.') });
+  const submit = page.getByRole('button', { name: 'Import', exact: true });
+  await expect(submit).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Share', exact: true })).toBeEnabled();
+  const lastFormat = page.getByRole('toolbar').getByRole('button', { name: 'Numbered list' });
+  await lastFormat.scrollIntoViewIfNeeded();
+  await expect(lastFormat).toBeInViewport();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+
+  await submit.click();
+  await expect(title(page)).toHaveValue(stem);
+  await expect(content(page)).toHaveText('Imported at a narrow viewport.');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 });

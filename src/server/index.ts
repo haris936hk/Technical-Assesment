@@ -3,9 +3,9 @@ import { createApp } from './app.js';
 import { createRequestPool } from './db/pool.js';
 
 const port = Number(process.env.PORT ?? 3000);
-const origin = new URL(process.env.APP_ORIGIN ?? `http://localhost:${process.env.NODE_ENV === 'production' ? port : 5173}`);
 if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('PORT must be a TCP port.');
-if (!['http:', 'https:'].includes(origin.protocol) || origin.href !== origin.origin + '/') {
+const origin = URL.parse(process.env.APP_ORIGIN ?? `http://localhost:${process.env.NODE_ENV === 'production' ? port : 5173}`);
+if (!origin || !['http:', 'https:'].includes(origin.protocol) || origin.href !== origin.origin + '/') {
   throw new Error('APP_ORIGIN must be an HTTP(S) origin without a path.');
 }
 const pool = createRequestPool();
