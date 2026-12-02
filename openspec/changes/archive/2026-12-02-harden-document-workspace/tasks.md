@@ -1,0 +1,28 @@
+# Tasks
+
+## 1. Cross-tab identity and draft recovery
+
+- [x] 1.1 Add the additive session context field, enforce context matching on document operations, and make switching consume the prior session atomically. In PostgreSQL tests, check cookie rotation, competing switches from the same context, rejection of an old-context create and import carrying the new cookie, unchanged document counts, and the existing expiry and `no-store` behavior on success and errors.
+- [x] 1.2 Fence document state and async results on switch, resume, and browser history restoration; revalidate with `/api/session` before rendering. In Playwright, start two tabs in the same browser context and delay an actual old-account document response. Switch in the first tab, assert both tabs lose the second tab's prior private titles, content, and draft, then release the response and confirm none reappears. Repeat with a real Back/Forward traversal and observe from restoration, including a back-forward-cache restore where the browser permits it. Exercise a switch with an interrupted response so tabs do not remain stuck or trust the old context.
+- [x] 1.3 Checkpoint dirty documents and attempted saves by account, document, and editing tab. Document the same-tab recovery scope and storage limitation in the README. In the two-tab test, switch back, reopen from the editing tab, explicitly restore the unsaved title and formatting, and verify the saved version did not change. Check explicit discard and verify a resumed draft still conflicts if the other tab saved a newer revision.
+
+## 2. Retry-safe writes and save outcomes
+
+- [x] 2.1 Add the Documents-owned receipt migration and atomic create/import deduplication through the existing use case. In PostgreSQL tests, assert concurrent requests for one attempt return the same document ID and leave one row, different attempt IDs create distinct documents, and replacing a file under the same attempt ID cannot create another. Verify a second account cannot reuse an attempt to access the first account's document. Keep the existing NUL, exact byte/line limit re-save, and invalid upload regressions green.
+- [x] 2.2 Retain create/import attempt IDs and expose a retry action; ask for the original file again if the selection is lost. In a browser test, let each real request commit, drop its successful response, and retry from the UI. Verify the original document opens, exactly one owned item exists for each action, and the imported text matches the original file.
+- [x] 2.3 Record the exact committed save revision and add owner-only outcome checks. In PostgreSQL tests, check that a status read without a receipt does not write, a retry of a committed attempt does not advance the revision even after a later edit, an uncommitted attempt retries successfully against an unchanged base, and an uncommitted attempt cannot overwrite a newer revision. Verify read-only recipients cannot query another person's save outcome.
+- [x] 2.4 Preserve the frozen save attempt separately from edits made after sending it; show unknown, confirmed, and conflicting outcomes. In Playwright, cover a dropped response after commit and a request dropped before commit. Keep editing while outcome is unknown; assert retries do not erase those later edits. In a second tab, save a newer revision before retrying the uncommitted attempt and verify the conflict leaves both the newer version and the local draft intact. Document status checks and retries in the README.
+
+## 3. Shared document freshness and grant visibility
+
+- [x] 3.1 Extend the PostgreSQL and two-account browser tests: grant once, open as the recipient, save new formatted content and a new title as the owner, then reopen and refresh as the recipient. Verify the later revision is read-only, the recipient never receives grant entries or share controls, and the owner still sees the grant. Keep the existing duplicate-grant and denied-mutation assertions; preserve the working sharing implementation.
+
+## 4. Database outage and migration recovery
+
+- [x] 4.1 Bound database checkout, query, and lock waiting and map dependency failure to retryable 503. Test both an unreachable and an unresponsive PostgreSQL instance in an isolated fixture: `/ready` must return 503 within 2 seconds, database-dependent requests must return 503 within 5 seconds of complete input, and an already-running app must return 200 on the first successful probe after recovery. Verify normal credential and revision errors remain distinct and `/api` errors still have `no-store`.
+- [x] 4.2 In a browser outage test, change the title and formatted content, interrupt PostgreSQL without restarting the app, and try to save. Verify retryable feedback and the intact draft, restore PostgreSQL, and resolve or retry the same attempt. Reopen to verify the saved result and document the outage recovery flow in the README.
+- [x] 4.3 Add a PostgreSQL integration fixture that holds a migration after pending DDL and a history insert, before commit. Terminate that runner's isolated connection at the barrier; verify no partial schema or history survived. Release the barrier and run two retries, asserting they serialize, apply pending versions once, and leave previously committed checksums unchanged. Preserve the existing transaction and advisory lock.
+
+## 5. Integrated verification
+
+- [x] 5.1 Run `npm run check`, the PostgreSQL integration suite, and the affected Playwright scenarios against a production Compose build upgraded from the baseline schema and containing an existing shared document. Verify pre-existing documents, formatting, and grants survive the additive migration and the original browser acceptance test still passes.

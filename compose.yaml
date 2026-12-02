@@ -1,0 +1,47 @@
+name: document-workspace
+
+x-application: &application
+  build: .
+  image: document-workspace:local
+  environment:
+    DATABASE_URL: postgres://workspace:workspace@db:5432/workspace
+    APP_ORIGIN: http://localhost:${APP_PORT:-3000}
+    DEMO_ACCOUNTS: "true"
+
+services:
+  db:
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_DB: workspace
+      POSTGRES_USER: workspace
+      POSTGRES_PASSWORD: workspace
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U workspace -d workspace"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  migrate:
+    <<: *application
+    command: [node, dist/runtime/server/db/cli.js]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  app:
+    <<: *application
+    ports:
+      - "127.0.0.1:${APP_PORT:-3000}:3000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/ready').then(r => { if (!r.ok) process.exitCode = 1; }).catch(() => { process.exitCode = 1; });"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+volumes:
+  postgres-data:
